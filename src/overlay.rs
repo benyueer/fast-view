@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::cmp::max;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -12,19 +11,18 @@ use windows::Win32::Graphics::Dwm::{
     DWM_TNP_VISIBLE, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, InvalidateRect, PAINTSTRUCT,
-    SetBkMode, SetTextColor, UpdateWindow, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, InvalidateRect,
+    PAINTSTRUCT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, GWL_USERDATA,
-    GetClientRect, IDC_ARROW, LWA_ALPHA, LoadCursorW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+    GWL_USERDATA, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, LWA_ALPHA,
+    LoadCursorW, RegisterClassW, SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -34,8 +32,17 @@ use crate::app_events::AppEvent;
 use crate::window_manager::WindowEntry;
 
 const CLASS_NAME: PCWSTR = w!("FastViewOverlay");
+const BASE_OPACITY: u8 = 245;
+const ROW_MARGIN: i32 = 16;
 const TILE_MARGIN: i32 = 12;
-const BASE_OPACITY: u8 = 235;
+const TARGET_HEIGHT: f32 = 180.0;
+const MIN_HEIGHT: i32 = 160;
+const MAX_HEIGHT: i32 = 260;
+const BACKGROUND_COLOR: COLORREF = COLORREF(0x1c1f2c);
+const TILE_COLOR: COLORREF = COLORREF(0x2c3143);
+const TILE_HOVER_COLOR: COLORREF = COLORREF(0x4d7dff);
+const TILE_BORDER_COLOR: COLORREF = COLORREF(0x3c4154);
+const TILE_HOVER_BORDER_COLOR: COLORREF = COLORREF(0xbfd3ff);
 
 pub struct Overlay {
     hwnd: HWND,
@@ -72,10 +79,7 @@ impl Overlay {
             }
             SetWindowLongPtrW(hwnd, GWL_USERDATA, state_ptr as isize);
             SetLayeredWindowAttributes(hwnd, COLORREF(0), BASE_OPACITY, LWA_ALPHA);
-            Ok(Self {
-                hwnd,
-                state: state_ptr,
-            })
+            Ok(Self { hwnd, state: state_ptr })
         }
     }
 
@@ -84,14 +88,14 @@ impl Overlay {
             return;
         }
         unsafe {
-            let width = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(SM_CXSCREEN);
-            let height = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(SM_CYSCREEN) / 3;
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let height = clamp((TARGET_HEIGHT + (ROW_MARGIN * 2) as f32) as i32, MIN_HEIGHT, MAX_HEIGHT);
             SetWindowPos(
                 self.hwnd,
                 HWND(0),
                 0,
                 0,
-                width,
+                screen_w,
                 height,
                 SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
@@ -124,18 +128,17 @@ impl Overlay {
     }
 
     pub fn is_visible(&self) -> bool {
-        unsafe {
-            self.state
-                .as_ref()
-                .map(|s| s.borrow().visible)
-                .unwrap_or(false)
-        }
+        unsafe { self.state.as_ref().map(|s| s.borrow().visible).unwrap_or(false) }
     }
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
         unsafe {
+            if let Some(state) = self.state.as_ref() {
+                let mut guard = state.borrow_mut();
+                guard.unregister_thumbnails();
+            }
             if !self.state.is_null() {
                 let _ = Box::from_raw(self.state);
                 self.state = null_mut();
@@ -212,9 +215,7 @@ impl OverlayState {
         self.layout
             .iter()
             .enumerate()
-            .find(|(_, rect)| {
-                pt.x >= rect.left && pt.x <= rect.right && pt.y >= rect.top && pt.y <= rect.bottom
-            })
+            .find(|(_, rect)| pt.x >= rect.left && pt.x <= rect.right && pt.y >= rect.top && pt.y <= rect.bottom)
             .map(|(idx, _)| idx)
     }
 
@@ -236,90 +237,76 @@ impl OverlayState {
             }
             let mut client = RECT::default();
             GetClientRect(hwnd, &mut client);
-            let background = CreateSolidBrush(COLORREF(0x202020));
-            FillRect(hdc, &client, background);
-            DeleteObject(background);
+            fill_rect_color(hdc, &client, BACKGROUND_COLOR);
 
-            let tile_brush = CreateSolidBrush(COLORREF(0x303030));
             for (idx, rect) in self.layout.iter().enumerate() {
-                FillRect(hdc, rect, tile_brush);
-                if self.hovered == Some(idx) {
-                    let highlight = CreateSolidBrush(COLORREF(0x6060ff));
-                    FrameRect(hdc, rect, highlight);
-                    DeleteObject(highlight);
-                }
-                if let Some(entry) = self.windows.get(idx) {
-                    let mut text = widestring(&entry.title);
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, COLORREF(0xffffff));
-                    DrawTextW(
-                        hdc,
-                        &mut text,
-                        rect as *const RECT as *mut RECT,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                    );
-                }
+                let hovered = self.hovered == Some(idx);
+                let fill = if hovered { TILE_HOVER_COLOR } else { TILE_COLOR };
+                let border = if hovered { TILE_HOVER_BORDER_COLOR } else { TILE_BORDER_COLOR };
+                fill_rect_color(hdc, rect, fill);
+                frame_rect_color(hdc, rect, border);
             }
-            DeleteObject(tile_brush);
+
             EndPaint(hwnd, &ps);
         }
     }
 }
 
-fn compute_layout(hwnd: HWND, windows: &[WindowEntry]) -> Vec<RECT> {
+fn clamp(value: i32, min_value: i32, max_value: i32) -> i32 {
+    value.max(min_value).min(max_value)
+}
+
+fn compute_layout(host: HWND, windows: &[WindowEntry]) -> Vec<RECT> {
     if windows.is_empty() {
         return Vec::new();
     }
+
     unsafe {
         let mut client = RECT::default();
-        GetClientRect(hwnd, &mut client);
-        let client_w = (client.right - client.left).max(1) as f32;
-        let client_h = (client.bottom - client.top).max(1) as f32;
+        GetClientRect(host, &mut client);
+        let available_width = (client.right - client.left).max(1) as f32;
+        let available_height = clamp(client.bottom - client.top - ROW_MARGIN * 2, MIN_HEIGHT, MAX_HEIGHT);
 
-        let target_h = 160.0f32; // Small size for thumbnails
         let mut aspect_ratios = Vec::with_capacity(windows.len());
-        
         for entry in windows {
-            let mut w_rect = RECT::default();
-            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(entry.hwnd, &mut w_rect);
-            let w = (w_rect.right - w_rect.left).max(1) as f32;
-            let h = (w_rect.bottom - w_rect.top).max(1) as f32;
+            let w = (entry.rect.right - entry.rect.left).max(1) as f32;
+            let h = (entry.rect.bottom - entry.rect.top).max(1) as f32;
             aspect_ratios.push(w / h);
         }
 
-        let margin = TILE_MARGIN as f32;
-        let mut total_w = margin;
+        let mut total_width = TILE_MARGIN as f32;
         for &ar in &aspect_ratios {
-            total_w += target_h * ar + margin;
+            total_width += TARGET_HEIGHT * ar + TILE_MARGIN as f32;
         }
 
-        let scale = if total_w > client_w {
-            client_w / total_w
+        let scale = if total_width > available_width {
+            available_width / total_width
         } else {
             1.0
         };
-
-        let final_h = target_h * scale;
-        let final_margin = margin * scale;
-        let mut scaled_total_w = final_margin;
-        let mut final_widths = Vec::with_capacity(windows.len());
-        for &ar in &aspect_ratios {
-            let fw = target_h * ar * scale;
-            final_widths.push(fw);
-            scaled_total_w += fw + final_margin;
-        }
-
-        let mut start_x = (client_w - scaled_total_w) / 2.0;
-        let start_y = (client_h - final_h) / 2.0;
+        let tile_height = clamp((TARGET_HEIGHT * scale) as i32, MIN_HEIGHT - ROW_MARGIN * 2, available_height);
+        let margin = (TILE_MARGIN as f32 * scale).round() as i32;
 
         let mut rects = Vec::with_capacity(windows.len());
-        for &w in &final_widths {
-            let left = start_x.round() as i32 + client.left;
-            let top = start_y.round() as i32 + client.top;
-            let right = left + w.round() as i32;
-            let bottom = top + final_h.round() as i32;
-            rects.push(RECT { left, top, right, bottom });
-            start_x += w + final_margin;
+        let mut row_width = margin;
+        for &ar in &aspect_ratios {
+            let width = (tile_height as f32 * ar).max(100.0).round() as i32;
+            row_width += width + margin;
+        }
+        row_width = row_width.min(client.right - client.left);
+        let mut cursor_x = ((client.right - client.left - row_width) / 2).max(0) + margin;
+        let top = ROW_MARGIN;
+
+        for &ar in &aspect_ratios {
+            let width = (tile_height as f32 * ar).max(100.0).round() as i32;
+            let rect = RECT {
+                left: cursor_x,
+                top,
+                right: cursor_x + width,
+                bottom: top + tile_height,
+            };
+            rects.push(rect);
+            cursor_x += width + margin;
         }
         rects
     }
@@ -353,8 +340,7 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
-            let createstruct =
-                &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            let createstruct = &*(lparam.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWL_USERDATA, createstruct.lpCreateParams as isize);
             LRESULT(0)
         }
@@ -385,8 +371,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSELEAVE => {
             if let Some(state) = state_ptr(hwnd) {
-                state.borrow_mut().hovered = None;
-                InvalidateRect(hwnd, None, BOOL(0));
+                if state.borrow_mut().hovered.take().is_some() {
+                    InvalidateRect(hwnd, None, BOOL(0));
+                }
                 let _ = state.borrow().sender.send(AppEvent::EdgeCleared);
             }
             LRESULT(0)
@@ -415,14 +402,22 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn state_ptr(hwnd: HWND) -> Option<&'static RefCell<OverlayState>> {
-    let raw =
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWL_USERDATA) }
-            as *const RefCell<OverlayState>;
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWL_USERDATA) } as *const RefCell<OverlayState>;
     unsafe { raw.as_ref() }
 }
 
-fn widestring(value: &str) -> Vec<u16> {
-    let mut data: Vec<u16> = value.encode_utf16().collect();
-    data.push(0);
-    data
+fn fill_rect_color(hdc: windows::Win32::Graphics::Gdi::HDC, rect: &RECT, color: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        FillRect(hdc, rect, brush);
+        DeleteObject(brush);
+    }
+}
+
+fn frame_rect_color(hdc: windows::Win32::Graphics::Gdi::HDC, rect: &RECT, color: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        FrameRect(hdc, rect, brush);
+        DeleteObject(brush);
+    }
 }
