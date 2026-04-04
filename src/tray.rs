@@ -103,7 +103,11 @@ unsafe fn add_tray_icon(hwnd: HWND) -> Result<()> {
     nid.uID = TRAY_UID;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
-    nid.hIcon = LoadIconW(None, IDI_APPLICATION)?;
+    
+    let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
+    let icon = LoadIconW(hinstance, PCWSTR(1 as _)).unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
+    nid.hIcon = icon;
+
     let tip = w!("Fast View");
     nid.szTip[..tip.as_wide().len()].copy_from_slice(tip.as_wide());
     Shell_NotifyIconW(NIM_ADD, &nid).ok()?;
