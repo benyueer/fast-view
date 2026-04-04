@@ -2,6 +2,10 @@
 name = "fast-view"
 version = "0.1.0"
 edition = "2024"
+description = "Edge-triggered window switcher overlay for Windows"
+authors = ["fast-view team"]
+license = "MIT"
+build = "build.rs"
 
 [dependencies]
 windows = { version = "0.56", features = [
@@ -17,3 +21,6 @@ windows = { version = "0.56", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
 ] }
+
+[build-dependencies]
+winres = "0.1"
