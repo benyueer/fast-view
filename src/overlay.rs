@@ -7,8 +7,9 @@ use windows::Win32::Foundation::{
     BOOL, COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY,
-    DWM_TNP_VISIBLE, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+    DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, InvalidateRect,
@@ -188,10 +189,12 @@ impl OverlayState {
                         let props = DWM_THUMBNAIL_PROPERTIES {
                             dwFlags: DWM_TNP_VISIBLE
                                 | DWM_TNP_RECTDESTINATION
-                                | DWM_TNP_SOURCECLIENTAREAONLY,
+                                | DWM_TNP_SOURCECLIENTAREAONLY
+                                | DWM_TNP_OPACITY,
                             fVisible: BOOL(1),
                             rcDestination: *dest,
                             fSourceClientAreaOnly: BOOL(1),
+                            opacity: 255,
                             ..Default::default()
                         };
                         let _ = DwmUpdateThumbnailProperties(thumbnail, &props);
